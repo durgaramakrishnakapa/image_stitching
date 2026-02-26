@@ -1,0 +1,417 @@
+import cv2
+import torch
+import kornia.feature as KF
+import numpy as np
+import matplotlib.pyplot as plt
+from itertools import combinations
+
+image_paths = ["img1.jpeg", "img2.jpeg", "img3.jpeg", "img4.jpeg"]
+
+images_color = []
+images_gray = []
+
+for path in image_paths:
+    img_color = cv2.imread(path)
+    img_gray = cv2.cvtColor(img_color, cv2.COLOR_BGR2GRAY)
+    images_color.append(img_color)
+    images_gray.append(img_gray)
+
+n = len(images_color)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+loftr = KF.LoFTR(pretrained="outdoor").to(device).eval()
+
+def compute_homography(imgA_gray, imgB_gray):
+    # Convert to tensor
+    tA = torch.from_numpy(imgA_gray).float().unsqueeze(0).unsqueeze(0)/255.
+    tB = torch.from_numpy(imgB_gray).float().unsqueeze(0).unsqueeze(0)/255.
+
+    tA = tA.to(device)
+    tB = tB.to(device)
+
+    with torch.no_grad():
+        out = loftr({"image0": tA, "image1": tB})
+
+    mkpts0 = out["keypoints0"].cpu().numpy()
+    mkpts1 = out["keypoints1"].cpu().numpy()
+    conf = out["confidence"].cpu().numpy()
+
+    # Filter confidence
+    mask = conf > 0.5
+    mkpts0 = mkpts0[mask]
+    mkpts1 = mkpts1[mask]
+
+    if len(mkpts0) < 10:
+        return None, 0
+
+    H, inliers = cv2.findHomography(mkpts0, mkpts1, cv2.RANSAC, 5.0)
+
+    if H is None:
+        return None, 0
+
+    inlier_ratio = inliers.sum() / len(mkpts0)
+
+    return H, inlier_ratio
+
+edges = {}
+threshold = 0.6
+
+for i, j in combinations(range(n), 2):
+    print(f"Matching {i} - {j}")
+    H, ratio = compute_homography(images_gray[i], images_gray[j])
+    print("Inlier ratio:", ratio)
+
+    if ratio > threshold:
+        edges[(i, j)] = H
+        edges[(j, i)] = np.linalg.inv(H)
+
+connections = {i:0 for i in range(n)}
+for (i, j) in edges:
+    connections[i] += 1
+
+ref = max(connections, key=connections.get)
+print("Reference image:", ref)
+
+
+
+global_H = {ref: np.eye(3)}
+
+for i in range(n):
+    if i == ref:
+        continue
+
+    if (i, ref) in edges:
+        global_H[i] = edges[(i, ref)]
+
+    elif (ref, i) in edges:
+        global_H[i] = np.linalg.inv(edges[(ref, i)])
+
+    else:
+        print(f"No direct connection between {i} and {ref}")
+
+
+
+def multiband_blend(img1, img2, mask, levels=5):
+    img1 = img1.astype(np.float32)
+    img2 = img2.astype(np.float32)
+    mask = mask.astype(np.float32)
+
+    gp_mask = [mask]
+    for i in range(levels):
+        mask = cv2.pyrDown(mask)
+        gp_mask.append(mask)
+
+    gp_img1 = [img1]
+    gp_img2 = [img2]
+
+    for i in range(levels):
+        img1 = cv2.pyrDown(img1)
+        img2 = cv2.pyrDown(img2)
+        gp_img1.append(img1)
+        gp_img2.append(img2)
+
+    lp_img1 = [gp_img1[-1]]
+    lp_img2 = [gp_img2[-1]]
+
+    for i in range(levels, 0, -1):
+        size = (gp_img1[i-1].shape[1], gp_img1[i-1].shape[0])
+        L1 = gp_img1[i-1] - cv2.pyrUp(gp_img1[i], dstsize=size)
+        L2 = gp_img2[i-1] - cv2.pyrUp(gp_img2[i], dstsize=size)
+        lp_img1.append(L1)
+        lp_img2.append(L2)
+
+    LS = []
+    for l1, l2, gm in zip(lp_img1, lp_img2, gp_mask[::-1]):
+        gm = cv2.resize(gm, (l1.shape[1], l1.shape[0]))
+        blended = l1 * gm[...,None] + l2 * (1 - gm[...,None])
+        LS.append(blended)
+
+    result = LS[0]
+    for i in range(1, len(LS)):
+        size = (LS[i].shape[1], LS[i].shape[0])
+        result = cv2.pyrUp(result, dstsize=size) + LS[i]
+
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+warped_images = []
+
+for i in range(n):
+    H_trans = np.array([[1,0,translation[0]],
+                        [0,1,translation[1]],
+                        [0,0,1]])
+
+    warped = cv2.warpPerspective(
+        images_color[i],
+        H_trans @ global_H[i],
+        (canvas_width, canvas_height)
+    )
+
+    warped_images.append(warped)
+
+---------------------------------------------------------------------------
+NameError                                 Traceback (most recent call last)
+/tmp/ipython-input-1143826510.py in <cell line: 0>()
+      2 
+      3 for i in range(n):
+----> 4     H_trans = np.array([[1,0,translation[0]],
+      5                         [0,1,translation[1]],
+      6                         [0,0,1]])
+
+NameError: name 'translation' is not defined
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+LoFTR-based general multi-image stitching pipeline research paper
+While there is no single "official" paper titled exactly "General Multi-image Stitching Pipeline" authored by the original LoFTR team, several research works have integrated LoFTR (Local Feature Transformer) into comprehensive multi-image stitching pipelines for various domains.
+The primary paper introducing the technology is LoFTR: Detector-Free Local Feature Matching with Transformers (2021). This work established the "detector-free" matching method that excels in low-texture or motion-blurred environments where traditional methods like SIFT often fail. 
+ResearchGate
+ResearchGate
+ +2
+Key Pipelines and Research Papers
+Several papers describe a LoFTR-based pipeline for general or domain-specific image stitching: 
+DEMIS (Deep Learning for Electron Microscopy Image Stitching): This research presents a tool and pipeline specifically designed for grid-based multi-image stitching using LoFTR to estimate transformations between pairs.
+UDTATIS (Unsupervised Disparity-Tolerant Terahertz Image Stitching): A 2025 paper that integrates the EfficientLoFTR framework into a two-stage design:
+Warp (Geometric Alignment): Uses LoFTR for feature extraction and matching.
+Composition (Image Fusion): Uses a diffusion model for seamless transitions.
+Automatic Image Unfolding and Stitching Framework: This framework combines LoFTR with other algorithms like SIFT and ORB to create a robust feature filtering pool for complex stitching tasks.
+Agricultural Robotics Pipeline: Research on "Robotic Plot-scale Peanut Counting" utilized a LoFTR-based stitching pipeline to merge sequential images from field scans for yield estimation. 
+ScienceDirect.com
+ScienceDirect.com
+ +5
+Standard LoFTR-Based Stitching Workflow
+Most research papers utilizing LoFTR for stitching follow this general algorithmic pipeline:
+Feature Detection & Matching: Unlike traditional pipelines, LoFTR performs dense matching directly on coarse-level feature maps, followed by refinement to sub-pixel accuracy, avoiding the need for a separate "keypoint detector".
+Transformation Estimation: Calculating an H-matrix (Homography) or Affine transformation using methods like RANSAC or Genetic Algorithms.
+Image Warping: Applying the estimated transformations to align the images into a common coordinate system.
+Blending/Composition: Combining the aligned images into a single panorama, often using advanced techniques like multi-scale fusion to hide seams. 
+SciTePress - SCIENCE AND TECHNOLOGY PUBLICATIONS
+SciTePress - SCIENCE AND TECHNOLOGY PUBLICATIONS
+ +5
+For a hands-on implementation of this pipeline, the Kornia library provides a practical demonstration of integrating LoFTR into an image stitching workflow. 
+YouTube
+YouTube
+Would you like a comparison of LoFTR vs. traditional methods (like SIFT/SURF) regarding their performance in image stitching?
+
+
+
+
+undefined
+undefined
+undefined
+15 sites
+Unsupervised disparity-tolerant algorithm for terahertz image stitching
+25 Aug 2025 — To address the unique characteristics of terahertz images, this paper proposes an Unsupervised Disparity-Tolerant Terahertz Image ...
+
+Nature
+
+(PDF) LoFTR: Detector-Free Local Feature Matching with Transformers
+1 Apr 2021 — The experiments on indoor and outdoor datasets show that LoFTR outperforms state-of-the-art methods by a large margin. LoFTR also ...
+
+ResearchGate
+
+Plot-scale peanut yield estimation using a phenotyping robot ...
+After the robotic scanning in the field, the sequential images of each peanut plot were stitched together using the Local Feature ...
+
+ScienceDirect.com
+
+Show all
+yes..which is better for stitching..?
+LoFTR is generally superior for stitching in complex or "real-world" scenarios, while SIFT remains better for simple, high-texture tasks where processing speed is a priority.
+The primary difference lies in how they handle images: LoFTR uses a detector-free approach that matches dense regions directly, whereas SIFT relies on finding specific keypoints first. 
+National Institutes of Health (.gov)
+National Institutes of Health (.gov)
+ +1
+Comparison Summary
+Feature 	LoFTR (Deep Learning)	SIFT (Traditional)
+Low-Texture Areas	Excellent; can match smooth walls, skies, and floors.	Poor; fails to find enough unique keypoints in these regions.
+Accuracy	High; produces sub-pixel accurate dense matches.	Moderate; accuracy depends heavily on clear, distinctive edges.
+Robustness	Strong against motion blur, lighting changes, and perspective shifts.	Sensitive to illumination changes and extreme perspective warps.
+Processing Speed	Slow; requires GPU acceleration for transformer-based inference.	Fast; can run efficiently on standard CPUs.
+Detailed Performance Breakdown
+When to use LoFTR: Use it for high-quality professional panoramas or challenging environments (e.g., indoor rooms with white walls, medical imagery, or drone mapping). Its global receptive field allows it to understand the context of a scene, enabling matches even where local textures are identical or missing.
+When to use SIFT: Use it for real-time mobile applications or simple outdoor scenes with plenty of unique objects (trees, buildings). It is significantly less computationally demanding than LoFTR's transformer architecture.
+The "Hybrid" Solution: Recent research suggests an ensemble approach—combining LoFTR, SIFT, and ORB—to filter the most reliable points and reduce the geometric distortion that can occur if a single model makes an error. 
+arXiv
+arXiv
+ +8
+Pro Tip: If your images have visible seams, the issue might not be the matcher (LoFTR/SIFT) but the blending algorithm (e.g., multi-band blending vs. simple weighted averaging) used in the final step of the pipeline. 
+GitHub
+GitHub
+ +1
+Explore the differences between LoFTR and SIFT for image stitching applications:
+Understanding LoFTR: Matching Image Features Without ...
+Jul 15, 2025 — Some explanations and code snippets are adapted from those sources with attribution. * 📷 Input Images. Let's start with the two i...
+
+Medium
+
+What is the difference between SIFT and SURF?
+Jul 23, 2025 — How SIFT is Different from SURF? Keypoint Detection: SIFT uses the Difference of Gaussian (DoG) approach for detecting keypoints, ...
+
+GeeksforGeeks
+
+Image Matching: Foundations, State of the Art, and Future ...
+Sep 24, 2025 — LoFTR does not rely on a feature-point detector but can implement dense image matching by itself. * 3.1. SuperPoint-Based Image Ma...
+
+National Institutes of Health (.gov)
+Research on Different Feature Matching Algorithms for ...
+Abstract. Panoramic image stitching technology has penetrated into every field of modern life. As an important part of the stitchi...
+
+Atlantis Press
+
+LoFTR: Research on End-to-End Feature Matching Method ...
+Jan 7, 2026 — LoFTR: Research on End-to-End Feature Matching Method Based on Transformer * Introduction: Technical Challenges of Feature Matchin...
+
+Oreate AI
+Unsupervised disparity-tolerant algorithm for terahertz image ...
+Aug 25, 2025 — Our approach introduces targeted optimizations for two critical stages: geometric distortion correction and image feature fusion. ...
+
+Nature
+
+Would you like to see a Python code example using the Kornia library to implement a LoFTR-based stitcher?
+
+
+
+
+undefined
+undefined
+undefined
+17 sites
+Image Matching: Foundations, State of the Art, and Future Directions
+24 Sept 2025 — By applying random geometric transformations (homographies) to real images and enforcing consistency of feature points and descrip...
+
+National Institutes of Health (.gov)
+Image Mosaic Research and Realization Based on LoFTR Algorithm
+Secondly the fine matching is refined at the Fine-level match, after the Fine-level match is established, the image overlapped are...
+
+ResearchGate
+
+LoFTR: Detector-Free Local Feature Matching with Transformers
+TL;DR: LoFTR can extract high-quality semi-dense matches even in indistinctive regions with low-textures, motion blur, or repetiti...
+GitHub Pages documentation
+·
+
+0:38
+Show all
+is writing the research paper on this good..?
+are waste of time and already avaible if i done with the loftr and homogrpahy
+Writing a research paper on a basic LoFTR + Homography pipeline is likely a waste of time if you are aiming for a top-tier computer vision conference (like CVPR or ICCV), as that specific combination is already considered a "standard" baseline.
+However, it is not a waste of time if you shift your focus toward solving a specific problem where that pipeline currently fails.
+Why a "Basic" Paper is Difficult to Publish
+Existing Tools: Libraries like Kornia already have "out-of-the-box" LoFTR stitching implementations.
+The "So What?" Factor: Reviewers will ask what your specific contribution is. Simply replacing SIFT with LoFTR in a standard pipeline is seen as an incremental engineering task, not original research.
+How to make it a "Good" Research Paper
+To make your work publishable, you need to add a novel contribution or apply it to a niche domain. Consider these angles:
+Domain-Specific Optimization: Apply the LoFTR pipeline to a field where stitching is notoriously hard, such as:
+Medical Imaging: Stitching endoscopic or microscopic frames (low texture, fluid movement).
+Remote Sensing: Stitching satellite/drone imagery with extreme perspective changes.
+Handling "Parallax" (The Big Weakness): Standard homography assumes a flat scene or a rotating camera. If the camera moves translationally, homography causes "ghosting." If you can integrate LoFTR with a Deep Warping method (like APAP or Shape-Preserving Warping), that is a strong paper.
+Efficiency/Mobile Bottlenecks: LoFTR is heavy. If you develop a Distilled or Quantized LoFTR pipeline that runs on a smartphone in real-time for stitching, that is highly valuable research.
+Semantic Stitching: Using LoFTR plus Semantic Segmentation to ensure that "important" objects (like people or cars) aren't cut in half or distorted during the stitching process.
+Verdict
+If you just want to show that LoFTR is better than SIFT, don't write a paper; just write a technical blog post or GitHub repo.
+If you want to write a research paper, you must identify a failure case of the current LoFTR pipeline and propose a unique fix for it.
+Do you have a specific dataset or a specific type of image (e.g., drone, underwater, indoor) you are working with?
+
+
+
+🥇 1️⃣ Medical Image Stitching (Microscopy / Endoscopy) — Very Strong
+
+Why it’s good:
+
+Low texture
+
+Repetitive patterns
+
+Motion blur
+
+Specular highlights
+
+Fluid distortions
+
+Hard for SIFT/ORB
+
+LoFTR advantage:
+
+Dense matching
+
+Works better in low-texture regions
+
+More stable correspondence
+
+Possible contribution:
+
+“Transformer-based dense matching for low-texture medical image mosaicing”
+
+Why strong:
+
+Medical imaging journals love practical improvements
+
+Less saturated than generic panorama
+
+Easier to publish than CVPR-level vision papers
+
+This is one of the best applied directions.
+You have pinpointed a high-impact niche. Medical journals value reliability over "flashy" AI, and traditional stitching often fails in surgery because organs look like uniform pink surfaces where SIFT can't find a single point.
+To turn this into a publishable paper, you should focus your research on these three specific "Medical LoFTR" challenges:
+1. The "Specular Highlight" Problem
+Endoscopes use bright lights that create white glints on wet tissue.
+The Issue: These glints move with the camera, tricking LoFTR into matching the "light" instead of the "tissue."
+Research Gap: Can you implement a mask or a preprocessing step that tells LoFTR to ignore specularities?
+2. Deformable vs. Rigid Registration
+Standard Homography assumes the scene is static. In endoscopy, the "ground" (organs) moves due to breathing or surgical tools.
+The Issue: A simple H-matrix will cause blurry edges because the tissue stretched between Frame A and Frame B.
+Research Gap: Combining LoFTR matches with a Thin-Plate Spline (TPS) or a Physics-Informed Neural Network (PINN) to account for tissue deformation.
+3. Real-time Constraints
+Surgeons need "Mosaicing" (stitching) in real-time to see a wider field of view.
+The Issue: LoFTR is slow.
+Research Gap: Propose a "Lite-LoFTR" pipeline or a Temporal Consistency approach where you only run full LoFTR every 
+ frames and use lighter tracking in between.
+Potential Paper Titles
+“Robust Endoscopic Mosaicing via Transformer-Based Dense Correspondence in Low-Texture Environments”
+“LoFTR-Med: A Deformation-Aware Image Stitching Pipeline for Minimally Invasive Surgery”
+Recommended Next Steps
+Get a Public Dataset: Look for the Hamlyn Centre Laparoscopic / Endoscopic Video Dataset or the CVC-EndoScene dataset.
+Run a Baseline: Run the standard LoFTR pipeline on these images.
+Identify the "Fail": Find exactly where it breaks (e.g., when the liver moves or when the light reflects). That "Fail" is your paper's introduction.
+Do you have access to medical image datasets, or would you like me to help you find open-source surgical video archives to test on?
+AI can make mistakes, so double-check responses
+
+
+

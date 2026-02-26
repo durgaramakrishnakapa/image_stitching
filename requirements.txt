@@ -1,0 +1,10 @@
+opencv-python
+torch
+torchvision
+torchaudio
+kornia
+numpy
+fastapi
+uvicorn[standard]
+python-multipart
+pillow
